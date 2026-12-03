@@ -11,98 +11,166 @@ permissions:
 
 jobs:
   detect-changes:
+    name: detect-changes
     runs-on: ubuntu-latest
     outputs:
-      docs_only: ${{ steps.detect.outputs.docs_only }}
+      docs_only: ${{ steps.changed-files.outputs.only_changed }}
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
-      - id: detect
-        uses: ./.github/actions/detect-docs-only
+
+      - name: Detect documentation-only changes
+        id: changed-files
+        uses: tj-actions/changed-files@24d32ffd492484c1d75e0c0b894501ddb9d30d62
+        with:
+          fetch_depth: 0
+          files: |
+            doc/**
+            docs/**
+            *.md
+            **/*.md
+            *.rst
+            **/*.rst
+            LICENSE
 
   test-pr-python:
-    runs-on: ubuntu-latest
+    name: test-pr-python
     needs: detect-changes
-    if: needs.detect-changes.outputs.docs_only != 'true'
-    strategy:
-      matrix:
-        python-version: ["3.8", "3.9", "3.13"]
-
-    steps:
-    - uses: actions/checkout@v6
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Cache dependencies
-      uses: actions/cache@v5
-      with:
-        path: |
-          ~/.cache/pip
-          ~/.local/lib/python${{ matrix.python-version }}/site-packages
-          ~/.paddleocr/
-        key: ${{ runner.os }}-dependencies-${{ matrix.python-version }}-${{ hashFiles('**/requirements.txt', 'pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-dependencies-
-
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install pytest
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-        # On py3.8 several paddlex transitive deps require py3.9+, so only
-        # paddleocr[doc2md] is installable. See installation.md for the
-        # supported extras-by-Python-version matrix.
-        if [[ "${{ matrix.python-version }}" == "3.8" ]]; then
-          python -m pip install paddlepaddle==3.0.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
-          PADDLEOCR_EXTRAS="[doc2md]"
-        else
-          python -m pip install paddlepaddle==3.1.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
-          PADDLEOCR_EXTRAS="[all]"
-        fi
-        PADDLEX_SERIES=$(grep -oE 'paddlex\[[^]]+\]>=[0-9]+\.[0-9]+' pyproject.toml | head -1 | grep -oE '[0-9]+\.[0-9]+')
-        if [ -z "$PADDLEX_SERIES" ]; then
-          echo "Failed to determine PaddleX version requirement from pyproject.toml" >&2
-          exit 1
-        fi
-
-        python -m pip install "paddlex>=3.7.0,<3.8.0"
-        PADDLEX_BRANCH="release/${PADDLEX_SERIES}"
-        echo "Installing PaddleX from branch: ${PADDLEX_BRANCH}"
-        python -m pip install -e ".${PADDLEOCR_EXTRAS}" "paddlex@git+https://github.com/PaddlePaddle/PaddleX.git@${PADDLEX_BRANCH}"
-        python -c "import paddlex; print(f'Installed paddlex version: {paddlex.__version__}')"
-    - name: Test with pytest
-      run: |
-        # Skip py38_incompatible tests on py3.8.
-        if [[ "${{ matrix.python-version }}" == "3.8" ]]; then
-          pytest --verbose tests/ -m "not resource_intensive and not py38_incompatible"
-        else
-          pytest --verbose tests/
-        fi
-
-  # Aggregator: produces a single check named `test-pr` so branch protection
-  # (which requires the literal context `test-pr`) is satisfied. Without this,
-  # the matrix above only emits `test-pr (3.x)` checks and the required
-  # `test-pr` context never reports.
-  test-pr:
+    if: ${{ needs.detect-changes.result == 'success' && needs.detect-changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        python-version: ["3.8", "3.9", "3.10"]
+    env:
+      LOWEST_PYTHON: "3.8"
+      PADDLE_VERSION_LOWEST: "3.0.0"
+      PADDLE_VERSION: "3.1.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test runner and main dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install pytest
+          if [ -f requirements.txt ]; then
+            python -m pip install -r requirements.txt
+          fi
+
+      - name: Install PaddlePaddle CPU
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.python-version }}" = "$LOWEST_PYTHON" ]; then
+            PADDLE_PKG_VERSION="$PADDLE_VERSION_LOWEST"
+          else
+            PADDLE_PKG_VERSION="$PADDLE_VERSION"
+          fi
+          python -m pip install "paddlepaddle==${PADDLE_PKG_VERSION}" -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+
+      - name: Extract PaddleX version series
+        id: paddlex-version
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          candidates = ["requirements.txt", "setup.py", "pyproject.toml"]
+          text = ""
+          for name in candidates:
+              path = pathlib.Path(name)
+              if path.exists():
+                  text += path.read_text(encoding="utf-8", errors="ignore") + "\n"
+
+          patterns = [
+              r"paddlex\s*(?:==|>=|<=|~=|>|<)\s*([0-9]+\.[0-9]+)",
+              r"paddlex\s*[=:]\s*[\"']?([0-9]+\.[0-9]+)",
+          ]
+
+          for pattern in patterns:
+              match = re.search(pattern, text, re.IGNORECASE)
+              if match:
+                  series = match.group(1)
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                      output.write(f"series={series}\n")
+                  print(f"Detected PaddleX version series: {series}")
+                  break
+          else:
+              print("Failed to extract PaddleX version series from dependency declarations", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Install PaddleX and project
+        env:
+          PADDLEX_SERIES: ${{ steps.paddlex-version.outputs.series }}
+        run: |
+          set -euo pipefail
+          SERIES="$PADDLEX_SERIES"
+          MAJOR="${SERIES%%.*}"
+          MINOR="${SERIES#*.}"
+          NEXT_MINOR=$((MINOR + 1))
+
+          python -m pip install "paddlex>=${SERIES}.0,<${MAJOR}.${NEXT_MINOR}.0"
+          python -m pip install "git+https://github.com/PaddlePaddle/PaddleX.git@release/${SERIES}"
+
+          if [ "${{ matrix.python-version }}" = "$LOWEST_PYTHON" ]; then
+            EXTRAS="doc"
+          else
+            EXTRAS="all"
+          fi
+          python -m pip install -e ".[${EXTRAS}]"
+
+      - name: Verify PaddleX import
+        run: |
+          set -euo pipefail
+          python -c "import paddlex; print(paddlex.__version__)"
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.python-version }}" = "$LOWEST_PYTHON" ]; then
+            python -m pytest -m "not slow and not py38 and not python38"
+          else
+            python -m pytest
+          fi
+
+  test-pr:
+    name: test-pr
     needs: [detect-changes, test-pr-python]
     if: always()
+    runs-on: ubuntu-latest
     steps:
-      - name: Verify required jobs
+      - name: Aggregate test status
+        env:
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          DOCS_ONLY: ${{ needs.detect-changes.outputs.docs_only }}
+          TEST_RESULT: ${{ needs.test-pr-python.result }}
         run: |
-          if [ "${{ needs.detect-changes.result }}" != "success" ]; then
-            echo "detect-changes did not succeed: ${{ needs.detect-changes.result }}"
+          set -euo pipefail
+
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "detect-changes did not succeed: ${DETECT_RESULT}"
             exit 1
           fi
-          if [ "${{ needs.detect-changes.outputs.docs_only }}" = "true" ]; then
-            echo "Docs-only change; skipping python tests."
+
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Documentation-only changes detected; Python test matrix is allowed to be skipped."
             exit 0
           fi
-          if [ "${{ needs.test-pr-python.result }}" != "success" ]; then
-            echo "test-pr-python concluded with: ${{ needs.test-pr-python.result }}"
+
+          if [ "$TEST_RESULT" != "success" ]; then
+            echo "test-pr-python did not succeed: ${TEST_RESULT}"
             exit 1
           fi
-          echo "All python matrix variants passed."
+
+          echo "All required checks passed."

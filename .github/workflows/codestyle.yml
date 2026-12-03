@@ -10,32 +10,83 @@ on:
 
 jobs:
   check-code-style:
-    runs-on: ubuntu-latest
+    # This job name is the required status check context in branch protection.
+    name: check-code-style
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.ref }}
+          # Full history is required so that the base commit is available for
+          # change detection.
           fetch-depth: 0
-      - id: detect
-        uses: ./.github/actions/detect-docs-only
-      - uses: actions/setup-python@v6
-        if: steps.detect.outputs.docs_only != 'true'
+
+      - name: Detect documentation-only changes
+        id: docs
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Safe default: never treat an unresolved/ambiguous situation as a
+          # documentation-only change, so the full check always runs.
+          docs_only=false
+
+          if [ -z "${BASE_SHA}" ] || [ -z "${HEAD_SHA}" ]; then
+            echo "::warning::Base or head commit is unknown; running the full code style check."
+          elif [[ "${BASE_SHA}" =~ ^0+$ ]]; then
+            echo "::notice::No previous commit for this ref; running the full code style check."
+          else
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "${BASE_SHA}" || true
+            fi
+
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "::error::Unable to resolve base commit ${BASE_SHA}."
+              exit 1
+            fi
+
+            # A failure here fails the step (and therefore the job); it is never
+            # silently downgraded to a documentation-only change.
+            changed_files="$(git diff --name-only "${BASE_SHA}"..."${HEAD_SHA}")"
+
+            docs_only=true
+            while IFS= read -r file; do
+              [ -n "${file}" ] || continue
+              case "${file}" in
+                docs/*|*.md|*.rst|*.txt) continue ;;
+                *) docs_only=false ;;
+              esac
+            done <<< "${changed_files}"
+          fi
+
+          echo "Documentation-only change: ${docs_only}"
+          echo "docs-only=${docs_only}" >> "${GITHUB_OUTPUT}"
+
+      - name: Skip code style check (documentation-only change)
+        if: steps.docs.outputs.docs-only == 'true'
+        shell: bash
+        run: echo "Only documentation files were changed; skipping the code style check."
+
+      - name: Set up Python
+        if: steps.docs.outputs.docs-only != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.10'
-      - name: Cache Python dependencies
-        if: steps.detect.outputs.docs_only != 'true'
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-      - name: Install Dependencies for Python
-        if: steps.detect.outputs.docs_only != 'true'
+
+      - name: Install check dependencies
+        if: steps.docs.outputs.docs-only != 'true'
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
-          pip install "clang-format==13.0.0"
-      - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
-        if: steps.detect.outputs.docs_only != 'true'
-        with:
-          extra_args: '--all-files'
+          python -m pip install pre-commit
+
+      - name: Run code style check
+        if: steps.docs.outputs.docs-only != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pre-commit run --all-files --show-diff-on-failure

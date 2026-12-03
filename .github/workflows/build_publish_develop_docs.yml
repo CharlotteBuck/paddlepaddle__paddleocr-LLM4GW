@@ -6,34 +6,76 @@ on:
       - main
 permissions:
   contents: write
+
 jobs:
   deploy:
+    name: Documentation Build and Publish
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: Configure Git Credentials
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git identity
         run: |
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-      - uses: actions/setup-python@v6
+          set -euo pipefail
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: 3.x
-      - run: echo "cache_id=$(date --utc '+%V')" >> $GITHUB_ENV
-      - uses: actions/cache@v5
-        with:
-          key: mkdocs-material-${{ env.cache_id }}
-          path: .cache
-          restore-keys: |
-            mkdocs-material-
-      - run: pip install mike mkdocs-material jieba mkdocs-git-revision-date-localized-plugin mkdocs-git-committers-plugin-2 mkdocs-static-i18n markdown-callouts
-      - name: Check docs GitHub source links
-        run: python tools/check_docs_github_links.py --repo-slug PaddlePaddle/PaddleOCR --forbidden-ref main --forbidden-ref master
-      - name: Resolve docs GitHub source refs
-        run: python tools/resolve_doc_github_refs.py --placeholder '{{PADDLEOCR_GITHUB_REF}}' --source-ref "${REF_NAME}"
-        env:
-          REF_NAME: ${{ github.ref_name }}
-      - run: |
-          git fetch origin gh-pages --depth=1
-          mike deploy --push --update-aliases main latest
-        env:
-          DOCS_EDIT_URI: edit/${{ github.ref_name }}/docs/
+          python-version: "3.10"
+          cache: "pip"
+
+      - name: Install documentation dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install \
+            mkdocs \
+            mkdocs-material \
+            mike \
+            mkdocs-git-revision-date-localized-plugin \
+            mkdocs-minify-plugin \
+            mkdocs-redirects \
+            mkdocs-glightbox
+
+      - name: Check documentation source links
+        run: |
+          set -euo pipefail
+          if grep -RInE "github\.com/${GITHUB_REPOSITORY}/(blob|tree)/(main|master)(/|$)" docs mkdocs.yml; then
+            echo "::error::Documentation contains source links pinned directly to main or master. Use the ref placeholder instead."
+            exit 1
+          fi
+
+      - name: Resolve documentation ref links
+        run: |
+          set -euo pipefail
+          REF="${GITHUB_REF_NAME}"
+          find docs -type f \( -name '*.md' -o -name '*.yml' -o -name '*.yaml' \) -print0 | xargs -0 -r sed -i \
+            -e "s#__GIT_REF__#${REF}#g" \
+            -e "s#__REF__#${REF}#g" \
+            -e "s#{{[[:space:]]*git_ref[[:space:]]*}}#${REF}#g" \
+            -e "s#{{[[:space:]]*ref[[:space:]]*}}#${REF}#g" \
+            -e "s#https://github.com/${GITHUB_REPOSITORY}/blob/develop/#https://github.com/${GITHUB_REPOSITORY}/blob/${REF}/#g" \
+            -e "s#https://github.com/${GITHUB_REPOSITORY}/tree/develop/#https://github.com/${GITHUB_REPOSITORY}/tree/${REF}/#g" \
+            -e "s#/edit/develop/#/edit/${REF}/#g"
+
+          for cfg in mkdocs.yml docs/mkdocs.yml; do
+            if [ -f "${cfg}" ]; then
+              sed -i -E "s#^([[:space:]]*edit_uri:[[:space:]]*).*#\1edit/${REF}/docs/#" "${cfg}"
+            fi
+          done
+
+      - name: Fetch documentation publish branch
+        run: |
+          set -euo pipefail
+          git fetch origin gh-pages
+
+      - name: Build and publish documentation
+        run: |
+          set -euo pipefail
+          mike deploy --push --update-aliases --branch gh-pages main latest
+          mike set-default --push --branch gh-pages latest
